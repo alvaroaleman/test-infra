@@ -61,11 +61,12 @@ type storedState struct {
 }
 
 type statusController struct {
-	pjClient ctrlruntimeclient.Client
-	logger   *logrus.Entry
-	config   config.Getter
-	ghc      githubClient
-	gc       git.ClientFactory
+	pjClient           ctrlruntimeclient.Client
+	logger             *logrus.Entry
+	config             config.Getter
+	ghc                githubClient
+	gc                 git.ClientFactory
+	usesGitHubAppsAuth bool
 
 	mergeChecker *mergeChecker
 
@@ -548,7 +549,7 @@ func (sc *statusController) search() []PullRequest {
 
 	orgExceptions, repos := queries.OrgExceptionsAndRepos()
 	orgs := sets.StringKeySet(orgExceptions)
-	query := openPRsQuery(orgs.List(), repos.List(), orgExceptions)
+	query := openPRsQuery(orgs.List(), repos.List(), orgExceptions, sc.usesGitHubAppsAuth)
 	now := time.Now()
 	log := sc.logger.WithField("query", query)
 	if query != sc.PreviousQuery {
@@ -600,8 +601,23 @@ func newBaseSHAGetter(baseSHAs map[string]string, ghc githubClient, org, repo, b
 	}
 }
 
-func openPRsQuery(orgs, repos []string, orgExceptions map[string]sets.String) string {
-	return "is:pr state:open sort:updated-asc " + orgRepoQueryString(orgs, repos, orgExceptions)
+func openPRsQuery(orgs, repos []string, orgExceptions map[string]sets.String) map[string]string {
+	result := map[string]string{}
+	for org, orgScopedIdentifier := range orgRepoQueryStrings(orgs, repos, orgExceptions) {
+		if splitByOrg {
+			if result[org] == "" {
+				result[org] = fmt.Sprintf("is:pr state:open sort:updated-asc")
+			}
+			result[org] += " " + strings.Join(orgScopedIdentifier, " ")
+		} else {
+			if result[""] == "" {
+				result[""] = "is:pr state:open sort:updated-asc"
+			}
+			result[""] += " " + strings.Join(orgScopedIdentifier, " ")
+		}
+	}
+
+	return result
 }
 
 const indexNamePassingJobs = "tide-passing-jobs"

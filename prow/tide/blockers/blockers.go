@@ -22,10 +22,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	githubql "github.com/shurcooL/githubv4"
 	"github.com/sirupsen/logrus"
+
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 )
 
 var (
@@ -70,15 +73,49 @@ func (b Blockers) GetApplicable(org, repo, branch string) []Blocker {
 }
 
 // FindAll finds issues with label in the specified orgs/repos that should block tide.
-func FindAll(ghc githubClient, log *logrus.Entry, label, orgRepoTokens string) (Blockers, error) {
-	issues, err := search(
-		context.Background(),
-		ghc,
-		log,
-		blockerQuery(label, orgRepoTokens),
-	)
-	if err != nil {
-		return Blockers{}, fmt.Errorf("error searching for blocker issues: %v", err)
+func FindAll(ghc githubClient, log *logrus.Entry, label string, orgRepoTokens map[string][]string, splitByOrg bool) (Blockers, error) {
+	queries := map[string]string{}
+	for org, query := range orgRepoTokens {
+		if splitByOrg {
+			if queries[org] == "" {
+				queries[org] = blockerQuery(label)
+			}
+			queries[org] += strings.Join(query, " ")
+		} else {
+			if queries[""] == "" {
+				queries[""] = blockerQuery(label)
+			}
+			queries[""] += strings.Join(query, " ")
+		}
+	}
+
+	var issues []Issue
+	var errs []error
+	var lock sync.Mutex
+	var wg sync.WaitGroup
+
+	for org, query := range queries {
+		org, query := org, query
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := search(
+				context.Background(),
+				ghc,
+				log,
+				org,
+				query,
+			)
+			lock.Lock()
+			defer lock.Unlock()
+			issues = append(issues, result...)
+			errs = append(errs, err)
+		}()
+	}
+	wg.Wait()
+
+	if err := utilerrors.NewAggregate(errs); err != nil {
+		return Blockers{}, fmt.Errorf("error searching for blocker issues: %w", err)
 	}
 
 	return fromIssues(issues, log), nil
@@ -117,12 +154,11 @@ func fromIssues(issues []Issue, log *logrus.Entry) Blockers {
 	return res
 }
 
-func blockerQuery(label, orgRepoTokens string) string {
+func blockerQuery(label string) string {
 	tokens := []string{
 		"is:issue",
 		"state:open",
 		fmt.Sprintf("label:\"%s\"", label),
-		orgRepoTokens,
 	}
 	return strings.Join(tokens, " ")
 }
@@ -135,7 +171,7 @@ func parseBranches(str string) []string {
 	return res
 }
 
-func search(ctx context.Context, ghc githubClient, log *logrus.Entry, q string) ([]Issue, error) {
+func search(ctx context.Context, ghc githubClient, log *logrus.Entry, org, q string) ([]Issue, error) {
 	requestStart := time.Now()
 	var ret []Issue
 	vars := map[string]interface{}{
@@ -146,8 +182,7 @@ func search(ctx context.Context, ghc githubClient, log *logrus.Entry, q string) 
 	var remaining int
 	for {
 		sq := searchQuery{}
-		// TODO alvaroaleman: Add github apps support
-		if err := ghc.QueryWithGitHubAppsSupport(ctx, &sq, vars, ""); err != nil {
+		if err := ghc.QueryWithGitHubAppsSupport(ctx, &sq, vars, org); err != nil {
 			return nil, err
 		}
 		totalCost += int(sq.RateLimit.Cost)
@@ -160,9 +195,13 @@ func search(ctx context.Context, ghc githubClient, log *logrus.Entry, q string) 
 		}
 		vars["searchCursor"] = githubql.NewString(sq.Search.PageInfo.EndCursor)
 	}
-	log.WithField(
-		"duration", time.Since(requestStart).String(),
-	).Debugf("Search for blocker query \"%s\" cost %d point(s). %d remaining.", q, totalCost, remaining)
+	log.WithFields(logrus.Fields{
+		"duration":       time.Since(requestStart).String(),
+		"pr_found_count": len(ret),
+		"query":          q,
+		"cost":           totalCost,
+		"remaining":      remaining,
+	}).Debug("FSearch for blocker query")
 	return ret, nil
 }
 

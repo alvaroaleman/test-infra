@@ -386,8 +386,8 @@ func (c *Controller) Sync() error {
 			for org := range orgExcepts {
 				orgs = append(orgs, org)
 			}
-			orgRepoQuery := orgRepoQueryString(orgs, repos.UnsortedList(), orgExcepts)
-			blocks, err = blockers.FindAll(c.ghc, c.logger, label, orgRepoQuery)
+			orgRepoQueries := orgRepoQueryStrings(orgs, repos.UnsortedList(), orgExcepts)
+			blocks, err = blockers.FindAll(c.ghc, c.logger, label, orgRepoQueries, c.usesGitHubAppsAuth)
 			if err != nil {
 				return err
 			}
@@ -1851,19 +1851,36 @@ func headContexts(log *logrus.Entry, ghc githubClient, pr *PullRequest) ([]Conte
 	return contexts, nil
 }
 
-func orgRepoQueryString(orgs, repos []string, orgExceptions map[string]sets.String) string {
+// constructQuery returns a map[org][]orgScopedQueryParts
+func orgRepoQueryStrings(orgs, repos []string, orgExceptions map[string]sets.String) map[string][]string {
+	result := map[string][]string{}
 	toks := make([]string, 0, len(orgs))
 	for _, o := range orgs {
-		toks = append(toks, fmt.Sprintf("org:\"%s\"", o))
+		if _, ok := result[o]; !ok {
+			result[o] = []string{fmt.Sprintf("org:\"%s\"", o)}
+		}
 
 		for _, e := range orgExceptions[o].List() {
-			toks = append(toks, fmt.Sprintf("-repo:\"%s\"", e))
+			result[o] = append(result[o], fmt.Sprintf("-repo:\"%s\"", e))
 		}
 	}
+
 	for _, r := range repos {
-		toks = append(toks, fmt.Sprintf("repo:\"%s\"", r))
+		if org, _, ok := splitOrgRepoString(r); ok {
+			result[org] = append(result[org], fmt.Sprintf("repo:\"%s\"", r))
+		}
 	}
-	return strings.Join(toks, " ")
+
+	return result
+}
+
+func splitOrgRepoString(orgRepo string) (string, string, bool) {
+	split := strings.Split(orgRepo, "/")
+	if len(split) != 2 {
+		// Just do it like the github search itself and ignore invalid orgRepo identifiers
+		return "", "", false
+	}
+	return split[0], split[1], true
 }
 
 // cacheIndexName is the name of the index that indexes presubmit+batch ProwJobs by

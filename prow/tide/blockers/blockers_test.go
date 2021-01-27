@@ -128,7 +128,7 @@ func TestBlockerQuery(t *testing.T) {
 	}
 
 	for _, tc := range tcs {
-		got := sets.NewString(strings.Split(blockerQuery("blocker", tc.orgRepoQuery), " ")...)
+		got := sets.NewString(strings.Split(blockerQuery("blocker")+" "+tc.orgRepoQuery, " ")...)
 		if !reflect.DeepEqual(got, tc.expected) {
 			t.Errorf("Expected blockerQuery(\"blocker\", %q)==%q, but got %q.", tc.orgRepoQuery, tc.expected, got)
 		}
